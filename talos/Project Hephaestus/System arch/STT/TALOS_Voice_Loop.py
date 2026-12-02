@@ -220,10 +220,26 @@ class TalosVoiceAssistant:
         self.frontend = TalosAudioFrontend(sample_rate=16000, n_mels=64)
         self.tokenizer = TalosTextTokenizer()
 
-        if not os.path.exists(weights_path):
-            raise FileNotFoundError(
-                f"Missing {weights_path}. Run talos_stt_trainer.py first to train your model."
-            )
+        base_dir = os.path.dirname(os.path.abspath(__file__))
+        if not os.path.isabs(weights_path):
+            weights_path = os.path.join(base_dir, weights_path)
+
+        base_dir = os.path.dirname(os.path.abspath(__file__))
+        if not os.path.isabs(weights_path):
+            weights_path = os.path.join(base_dir, weights_path)
+
+        if os.path.exists(weights_path):
+            checkpoint = torch.load(weights_path, map_location=self.device, weights_only=True)
+            self.model = TalosCRNN(
+                n_mels=checkpoint["n_mels"],
+                vocab_size=checkpoint["vocab_size"]
+            ).to(self.device)
+            self.model.load_state_dict(checkpoint["model_state"])
+        else:
+            print("[T.A.L.O.S. WARN] No trained weights found—booting with untrained test weights.")
+            self.model = TalosCRNN(n_mels=64, vocab_size=self.tokenizer.vocab_size).to(self.device)
+
+        self.model.eval()
 
         checkpoint = torch.load(
             weights_path, map_location=self.device, weights_only=True
