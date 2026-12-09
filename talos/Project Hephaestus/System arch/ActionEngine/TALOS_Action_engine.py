@@ -293,6 +293,22 @@ class LocalLLMAdapter:
 
         return _generate
 
+class WindowNativeTTS:
+    """ZZero-dependency Windoes Speech API (SAPI) wrapper using PowerShell."""
+    def speak_async(self, text):
+        safe_text = text.replace("'", "''")
+        cmd = [
+            "powershell", "-Command",
+            f"Add-Type -AssemblyName System.Speech; "
+            f"(New-Object System.Speech.Synthesis.SpeechSynthesizer).Speak('{safe_text}')"
+        ]
+        subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+
+
+
+
 
 class TalosFeedbackLoop:
     """
@@ -420,7 +436,9 @@ if __name__ == "__main__":
             return '[ACTION: create_file("mission_log.txt", "Temporary diagnostic log.")]'
         return "standing by."
 
-    talos = TalosFeedbackLoop(llm_generate_fn=mock_llm_backend)
+    talos = TalosFeedbackLoop(llm_generate_fn=mock_llm_backend,
+                              tts_engine=WindowNativeTTS()
+    )
     print("--- Step 1: Create a test file ---")
     talos.process_user_request("Create a mission log file.")
     print("\n--- Step 2: Request destructive delete (trigger gate) ---")

@@ -249,6 +249,7 @@ class TalosVoiceAssistant:
         tts_instance = TalosTTS() if TalosTTS is not None else None
         self.router = TalosCommandRouter(tts_engine=tts_instance)
         self.mic = WindowsLiveMicStream(sample_rate=16000, chunk_ms=100)
+        
 
     def _transcribe_buffer(self, audio_array):
         trimmed = self.frontend.trim_silence(audio_array)
