@@ -9,6 +9,7 @@ from ctypes import wintypes
 import numpy as np
 import torch
 
+from TALOS_Action_engine import TalosFeedbackLoop, LocalLLMAdapther
 from TALOS_STT_frontend import TalosAudioFrontend
 from TALOS_STT_trainer import TalosCRNN, TalosTextTokenizer
 

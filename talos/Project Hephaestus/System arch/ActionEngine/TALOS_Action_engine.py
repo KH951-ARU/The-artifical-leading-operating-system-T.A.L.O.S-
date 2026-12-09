@@ -245,72 +245,157 @@ class TalosActionEngine:
 # =====================================================================
 # 3. TWO-PASS LLM FEEDBACK LOOP (INTENT -> ACTION -> SUMMARY)
 # =====================================================================
+
+class LocalLLMAdapter:
+    """
+    Zero-dependency adapter connecting your local LLM to TalosFeedbackLoop.
+    Supports:
+      - Local HTTP servers (e.g., Ollama / llama.cpp server) via built-in urllib
+      - Local Python callables (e.g., your custom PyTorch model or llama-cpp-python)
+    """
+    @staticmethod
+    def from_local_http(endpoint_url="http://127.0.0", model_name="llama3"):
+        import json
+        import urllib.request
+
+        def _generate(messages):
+            payload = json.dumps({
+                "model": model_name,
+                "messages": messages,
+                "stream": False
+            }).encode("utf-8")
+
+            req = urllib.request.Request(
+                endpoint_url,
+                data=payload,
+                headers={"Content-Type": "application/json"},
+                method="POST"
+            )
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                return data["message"]["content"].strip()
+
+        return _generate
+
+    @staticmethod
+    def from_custom_model(generate_text_fn):
+        """
+        Wraps a custom local model function `generate_text_fn(prompt_str) -> str`
+        by formatting chat history into a single prompt string.
+        """
+        def _generate(messages):
+            formatted = []
+            for m in messages:
+                role = m["role"].upper()
+                formatted.append(f"{role}: {m['content']}")
+            formatted.append("ASSISTANT:")
+            return generate_text_fn("\n".join(formatted)).strip()
+
+        return _generate
+
+
 class TalosFeedbackLoop:
     """
-    Connects your LLM, the Windows Action Engine, and optional TalosTTS.
-    Pass 1: LLM decides whether to output an [ACTION: ...] tag.
-    Pass 2: Raw OS output is fed back to the LLM to generate a spoken summary.
+    Connects your LLM, the Windows Action Engine, a destructive-action
+    confirmation gate, and optional TalosTTS.
     """
-
     SYSTEM_PROMPT = (
         "You are T.A.L.O.S., an intelligent Windows system assistant.\n"
         "You have access to these exact tools:\n"
         '- [ACTION: open_app("app_name")] -> Apps: notepad, calculator, terminal, powershell, explorer, task manager, paint\n'
         '- [ACTION: system_stats("component")] -> Components: "all", "cpu", "ram", "disk"\n'
-        "- [ACTION: list_files()]\n"
+        '- [ACTION: list_files()]\n'
         '- [ACTION: create_file("filename.txt", "text content")]\n'
         '- [ACTION: read_file("filename.txt")]\n'
         '- [ACTION: delete_file("filename.txt")]\n'
-        "- [ACTION: get_time()]\n\n"
+        '- [ACTION: get_time()]\n\n'
         "RULES:\n"
         "1. When the user asks you to perform a system task, output ONLY the [ACTION: ...] tag.\n"
         "2. When you receive a [SYSTEM_FEEDBACK] message, summarize what happened clearly and concisely in 1-2 spoken sentences without any tags."
     )
 
-    def __init__(self, llm_generate_fn, tts_engine=None):
-        """
-        Args:
-        llm_generate_fn: Callable taking messages (list of dicts) and returning a string.
-        tts_engine: Optional TalosTTS instance for spoken output.
-        """
+    def __init__(self, llm_generate_fn, tts_engine=None, require_confirmation=None):
         self.llm_generate = llm_generate_fn
         self.engine = TalosActionEngine()
         self.tts = tts_engine
         self.history = [{"role": "system", "content": self.SYSTEM_PROMPT}]
 
-    def process_user_request(self, user_text):
-        self.history.append({"role": "user", "content": user_text})
-        # --- PASS 1: LLM INTENT & ACTION GENERATION ---
-        first_reply = self.llm_generate(self.history)
-        has_action, clean_text, system_result = self.engine.execute_from_text(
-            first_reply
+        # Tools that require spoken/text confirmation before running
+        self.require_confirmation = (
+            set(require_confirmation)
+            if require_confirmation is not None
+            else {"delete_file"}
         )
-        if not has_action:
-            # Normal conversation (no OS action needed)
-            self.history.append({"role": "assistant", "content": clean_text})
-            self._speak(clean_text)
-            return clean_text
+        self._pending_action = None
+
+    def _run_action_and_summarize(self, raw_action_tag):
+        """Executes a verified action tag and feeds the OS result back to the LLM."""
+        _, _, system_result = self.engine.execute_from_text(raw_action_tag)
         print(f"[ACTION EXECUTED] -> {system_result}")
-        # --- PASS 2: FEEDBACK LOOP (LLM SUMMARIZES WHAT HAPPENED) ---
-        self.history.append({"role": "assistant", "content": first_reply})
-        self.history.append(
-            {
-                "role": "user",
-                "content": (
-                    f"[SYSTEM_FEEDBACK]: {system_result}\n"
-                    "Summarize the result of this action concisely for the user."
-                ),
-            }
-        )
+
+        self.history.append({"role": "assistant", "content": raw_action_tag})
+        self.history.append({
+            "role": "user",
+            "content": (
+                f"[SYSTEM_FEEDBACK]: {system_result}\n"
+                "Summarize the result of this action concisely for the user."
+            )
+        })
+
         final_summary = self.llm_generate(self.history)
         self.history.append({"role": "assistant", "content": final_summary})
         self._speak(final_summary)
         return final_summary
 
+    def process_user_request(self, user_text):
+        clean_input = user_text.strip().lower()
+
+        # --- GATE CHECK: HANDLE PENDING CONFIRMATION FIRST ---
+        if self._pending_action is not None:
+            pending_tag, desc = self._pending_action
+            self._pending_action = None
+
+            if clean_input in {"yes", "y", "confirm", "do it", "proceed", "approved"}:
+                return self._run_action_and_summarize(pending_tag)
+            else:
+                cancel_msg = f"Cancelled {desc}. No changes were made."
+                self.history.append({"role": "user", "content": user_text})
+                self.history.append({"role": "assistant", "content": cancel_msg})
+                self._speak(cancel_msg)
+                return cancel_msg
+
+        self.history.append({"role": "user", "content": user_text})
+
+        # --- PASS 1: LLM INTENT & ACTION GENERATION ---
+        first_reply = self.llm_generate(self.history)
+        match = re.search(r'\[ACTION:\s*([a-zA-Z0-9_]+)\((.*?)\)\]', first_reply, flags=re.DOTALL)
+
+        if not match:
+            clean_text = first_reply.strip()
+            self.history.append({"role": "assistant", "content": clean_text})
+            self._speak(clean_text)
+            return clean_text
+
+        func_name = match.group(1)
+        raw_args = match.group(2).strip()
+        action_tag = match.group(0)
+
+        # --- INTERCEPT DESTRUCTIVE ACTIONS FOR CONFIRMATION ---
+        if func_name in self.require_confirmation:
+            desc = f"{func_name}({raw_args})"
+            self._pending_action = (action_tag, desc)
+            prompt_msg = f"Warning: Confirm execution of {func_name} on {raw_args or 'target'}. Say confirm or cancel."
+            self._speak(prompt_msg)
+            return prompt_msg
+
+        # --- PASS 2: EXECUTE & SUMMARIZE ---
+        return self._run_action_and_summarize(action_tag)
+
     def _speak(self, text):
         print(f"[T.A.L.O.S.]: {text}")
         if self.tts is not None:
             self.tts.speak_async(text)
+
 
 
 # =====================================================================
@@ -325,27 +410,20 @@ if __name__ == "__main__":
         # Pass 2: Summarize raw system output naturally
         if last_msg.startswith("[SYSTEM_FEEDBACK]:"):
             raw = last_msg.split("\n")[0].replace("[SYSTEM_FEEDBACK]: ", "")
-            if "CPU Load:" in raw:
-                return f"Diagnostic complete. {raw.replace('STATUS: SUCCESS | ', '')}"
-            if "Created" in raw:
-                return "I have created your mission log file and saved the notes inside your workspace."
-            if "Launched" in raw:
-                return "Calculator is now open on your screen."
-            return f"Task completed: {raw}"
+            return f"Action complete. {raw.replace('STATUS: SUCCESS | ', '')}"
+        
         # Pass 1: Emit structured action tags
         lower = last_msg.lower()
-        if "stats" in lower or "cpu" in lower or "ram" in lower:
-            return '[ACTION: system_stats("all")]'
-        if "note" in lower or "create" in lower:
-            return '[ACTION: create_file("mission_log.txt", "T.A.L.O.S. core systems verified.")]'
-        if "calculator" in lower:
-            return '[ACTION: open_app("calculator")]'
-        return "Standing by for your command."
+        if "delete" in lower:
+            return '[ACTION: delete_file("mission_log.txt")]'
+        if "create" in lower:
+            return '[ACTION: create_file("mission_log.txt", "Temporary diagnostic log.")]'
+        return "standing by."
 
     talos = TalosFeedbackLoop(llm_generate_fn=mock_llm_backend)
-    print("--- Test 1: Reading Live Windows Telemetry ---")
-    talos.process_user_request("Check my system stats.")
-    print("\n--- Test 2: Creating a Workspace File ---")
-    talos.process_user_request("Create a note confirming core systems are verified.")
-    print("\n--- Test 3: Launching a Windows App ---")
-    talos.process_user_request("Open the calculator.")
+    print("--- Step 1: Create a test file ---")
+    talos.process_user_request("Create a mission log file.")
+    print("\n--- Step 2: Request destructive delete (trigger gate) ---")
+    talos.process_user_request("Delete mission_log.txt")
+    print("\n--- Step 3: Confirm action ---")
+    talos.process_user_request("Confirm.")
