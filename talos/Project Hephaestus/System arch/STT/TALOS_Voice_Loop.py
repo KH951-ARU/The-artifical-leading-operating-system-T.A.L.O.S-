@@ -224,22 +224,17 @@ class TalosVoiceAssistant:
         if not os.path.isabs(weights_path):
             weights_path = os.path.join(base_dir, weights_path)
 
-        base_dir = os.path.dirname(os.path.abspath(__file__))
-        if not os.path.isabs(weights_path):
-            weights_path = os.path.join(base_dir, weights_path)
-
-        if os.path.exists(weights_path):
-            checkpoint = torch.load(weights_path, map_location=self.device, weights_only=True)
-            self.model = TalosCRNN(
-                n_mels=checkpoint["n_mels"],
-                vocab_size=checkpoint["vocab_size"]
-            ).to(self.device)
-            self.model.load_state_dict(checkpoint["model_state"])
-        else:
-            print("[T.A.L.O.S. WARN] No trained weights found—booting with untrained test weights.")
-            self.model = TalosCRNN(n_mels=64, vocab_size=self.tokenizer.vocab_size).to(self.device)
-
-        self.model.eval()
+        if not os.path.exists(weights_path):
+            dataset_dir = os.path.join(base_dir, "talos_stt_dataset")
+            if os.path.exists(os.path.join(dataset_dir, "manifest.csv")):
+                print(f"[T.A.L.O.S.] '{os.path.basename(weights_path)}' not found. Auto-training from dataset...")
+                from TALOS_STT_trainer import train_talos_stt
+                train_talos_stt(dataset_dir=dataset_dir, model_save_path=weights_path)
+            else:
+                raise FileNotFoundError(
+                    f"Missing weights at '{weights_path}' and no dataset at '{dataset_dir}'. "
+                    "Run TALOS_Dataset_Recorder.py first, then TALOS_STT_Trainer.py."
+                )
 
         checkpoint = torch.load(
             weights_path, map_location=self.device, weights_only=True
