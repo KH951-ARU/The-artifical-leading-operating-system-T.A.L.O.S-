@@ -220,6 +220,15 @@ class TalosVoiceAssistant:
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         self.frontend = TalosAudioFrontend(sample_rate=16000, n_mels=64)
         self.tokenizer = TalosTextTokenizer()
+        self.tts = TalosTTS()
+        llm_fn = LocalLLMAdapther.from_local_http(
+            endpoint_url="http://127.0.0",
+            model_name="llama3"
+        )
+        self.action_loop = TalosFeedbackLoop(
+            llm_generate_fn=llm_fn,
+            tts_engine=self.tts
+        )
 
         base_dir = os.path.dirname(os.path.abspath(__file__))
         if not os.path.isabs(weights_path):
