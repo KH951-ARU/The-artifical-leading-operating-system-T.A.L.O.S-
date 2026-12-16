@@ -95,9 +95,8 @@ class TalosAudioFrontend:
             return np.array([], dtype=np.float32)
 
         pad_samples = int(round((pad_ms / 1000.0) * self.sr))
-        active_indices = active_frames[0]
-        start_sample = max(0, active_indices[0] * self.hop_len - pad_samples)
-        end_sample = min(len(audio), active_indices[-1] * self.hop_len + self.frame_len + pad_samples)
+        start_sample = max(0, int(active_frames[0]) * self.hop_len - pad_samples)
+        end_sample = min(len(audio), int(active_frames[-1]) * self.hop_len + self.frame_len + pad_samples)
 
         return audio[start_sample:end_sample]
 

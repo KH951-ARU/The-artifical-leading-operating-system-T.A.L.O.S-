@@ -1,3 +1,4 @@
+import sys
 import os
 import time
 import wave
@@ -9,13 +10,26 @@ from ctypes import wintypes
 import numpy as np
 import torch
 
-from TALOS_Action_engine import TalosFeedbackLoop, LocalLLMAdapther
+_STT_DIR = os.path.dirname(os.path.abspath(__file__))
+_SYS_ARCH_DIR = os.path.dirname(_STT_DIR)
+for _folder in [_SYS_ARCH_DIR] + [
+    os.path.join(_SYS_ARCH_DIR, d) for d in os.listdir(_SYS_ARCH_DIR)
+    if os.path.isdir(os.path.join(_SYS_ARCH_DIR, d))
+]:
+    if _folder not in sys.path:
+        sys.path.insert(0, _folder)
+
 from TALOS_STT_frontend import TalosAudioFrontend
 from TALOS_STT_trainer import TalosCRNN, TalosTextTokenizer
 
-# Optional import of your pure-Python TTS engine; falls back cleanly if standalone
 try:
-    from TALOS_TTS import TalosTTS
+    from TALOS_Action_engine import LocalLLmAdapther, TalosFeedbackLoop  # pyright: ignore[reportMissingImports]
+except ImportError:
+    LocalLLmAdapther = None
+    TalosFeedbackLoop = None
+    
+try:
+    from TALOS_TTS import TalosTTS  # pyright: ignore[reportMissingImports]
 except ImportError:
     TalosTTS = None
 
@@ -156,8 +170,29 @@ class TalosCommandRouter:
         print(f"[T.A.L.O.S.]: {text}")
         if self.muted:
             return
+
+        import winsound
         if self.tts is not None:
-            self.tts.speak(text)
+            for method_name in ("speak", "say", "synthesize_and_play", "play", "synthesize", "generate"):
+                fn = getattr(self.tts, method_name, None)
+                if callable(fn):
+                    result = fn(text)
+                    if isinstance(result, str) and os.path.exists(result):
+                        winsound.PlaySound(result, winsound.SND_FILENAME)
+                    elif isinstance(result, np.ndarray) and len(result) > 0:
+                        tmp_wav = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_talos_tts_out.wav")
+                        pcm = (np.clip(result, -1.0, 1.0) * 32767).astype(np.int16)
+                        with wave.open(tmp_wav, "wb") as wf:
+                            wf.setnchannels(1)
+                            wf.setsampwidth(2)
+                            wf.setframerate(getattr(self.tts, "sr", 16000))
+                            wf.writeframes(pcm.tobytes())
+                        winsound.PlaySound(tmp_wav, winsound.SND_FILENAME)
+                    return
+
+        winsound.Beep(880, 150)
+
+
 
     def dispatch(self, raw_transcript, min_confidence=0.68):
         if not raw_transcript:
@@ -221,39 +256,33 @@ class TalosVoiceAssistant:
         self.frontend = TalosAudioFrontend(sample_rate=16000, n_mels=64)
         self.tokenizer = TalosTextTokenizer()
         self.tts = TalosTTS()
-        llm_fn = LocalLLMAdapther.from_local_http(
-            endpoint_url="http://127.0.0",
-            model_name="llama3"
-        )
-        self.action_loop = TalosFeedbackLoop(
-            llm_generate_fn=llm_fn,
-            tts_engine=self.tts
-        )
+        if LocalLLmAdapther is not None and TalosFeedbackLoop is not None:
+            llm_fn = LocalLLmAdapther.from_local_http(
+                endpoint_url="http://127.0.0",
+                model_name="llama3"
+            )
+            self.action_loop = TalosFeedbackLoop(llm_generate_fn=llm_fn,)
+        else:
+            print("[T.A.L.O.S. WARN] Action Engine offline—running in standalone voice command mode.")
+            self.feedback_loop = None
 
         base_dir = os.path.dirname(os.path.abspath(__file__))
         if not os.path.isabs(weights_path):
             weights_path = os.path.join(base_dir, weights_path)
 
-        if not os.path.exists(weights_path):
-            dataset_dir = os.path.join(base_dir, "talos_stt_dataset")
-            if os.path.exists(os.path.join(dataset_dir, "manifest.csv")):
-                print(f"[T.A.L.O.S.] '{os.path.basename(weights_path)}' not found. Auto-training from dataset...")
-                from TALOS_STT_trainer import train_talos_stt
-                train_talos_stt(dataset_dir=dataset_dir, model_save_path=weights_path)
-            else:
-                raise FileNotFoundError(
-                    f"Missing weights at '{weights_path}' and no dataset at '{dataset_dir}'. "
-                    "Run TALOS_Dataset_Recorder.py first, then TALOS_STT_Trainer.py."
-                )
+        if os.path.exists(weights_path):
+            checkpoint = torch.load(weights_path, map_location=self.device, weights_only=True)
+            self.model = TalosCRNN(
+                n_mels=checkpoint["n_mels"],
+                vocab_size=checkpoint["vocab_size"]
+            ).to(self.device)
+            self.model.load_state_dict(checkpoint["model_state"])
+        else:
+            print("[T.A.L.O.S. WARN] No trained weights found—booting with untrained test weights.")
+            self.model = TalosCRNN(n_mels=64, vocab_size=self.tokenizer.vocab_size).to(self.device)
 
-        checkpoint = torch.load(
-            weights_path, map_location=self.device, weights_only=True
-        )
-        self.model = TalosCRNN(
-            n_mels=checkpoint["n_mels"], vocab_size=checkpoint["vocab_size"]
-        ).to(self.device)
-        self.model.load_state_dict(checkpoint["model_state"])
         self.model.eval()
+
 
         tts_instance = TalosTTS() if TalosTTS is not None else None
         self.router = TalosCommandRouter(tts_engine=tts_instance)
